@@ -19,7 +19,7 @@ const MONTHS = [
   'Apr',
 ];
 
-function createDefaultBackPage(adviserName = 'RICHARD R. RAQUEÑO') {
+function createDefaultBackPage(adviserName = 'MIKE B. MARIANO') {
   const makeMonthMap = (val) =>
     MONTHS.reduce((acc, m) => {
       acc[m] = val;
@@ -4578,7 +4578,7 @@ function App() {
         }}
       >
         <div>COPYRIGHT ©2026. ALL RIGHTS RESERVED.</div>
-        <div>Learner Portal • West Tabacal Region National High School</div>
+        <div>Created by: Mike B. Mariano</div>
       </footer>
     </div>
   );
