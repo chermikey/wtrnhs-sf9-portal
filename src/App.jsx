@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 
-const ADVISER_PIN = '1234'; // Palitan mo ito kung gusto mo ng ibang Adviser PIN
-const ADMIN_PASSWORD = 'admin123'; // Palitan mo ito kung gusto mo ng ibang Admin Password
+const ADVISER_PIN = type="password"; // Palitan mo ito kung gusto mo ng ibang Adviser PIN
+const ADMIN_PASSWORD = type="password"; // Palitan mo ito kung gusto mo ng ibang Admin Password
 const SCHOOL_LOGO_SRC = '/wtrnhs-logo.png';
 const DEPED_LOGO_SRC = '/deped-logo.png';
 
@@ -19,7 +19,7 @@ const MONTHS = [
   'Apr',
 ];
 
-function createDefaultBackPage(adviserName = 'RICHARD R. RAQUEÑO') {
+function createDefaultBackPage(adviserName = 'MIKE B. MARIANO') {
   const makeMonthMap = (val) =>
     MONTHS.reduce((acc, m) => {
       acc[m] = val;
@@ -161,7 +161,7 @@ const INITIAL_STUDENTS = [
     id: '123456789012',
     name: 'DELA CRUZ, JUAN',
     lrn: '123456789012',
-    password: 'juan123',
+    password: type="password" ,
     curriculum: 'Special Program in the Arts',
     gradeLevel: 'Grade 8',
     section: 'Canseco',
@@ -188,7 +188,7 @@ const INITIAL_STUDENTS = [
     id: '123456789013',
     name: 'REYES, MARIA CLARA',
     lrn: '123456789013',
-    password: 'maria123',
+    password: type="password",
     curriculum: 'Basic Education Curriculum',
     gradeLevel: 'Grade 7',
     section: 'Daisy',
@@ -214,7 +214,7 @@ const INITIAL_STUDENTS = [
     id: '223456789014',
     name: 'SANTOS, PEDRO',
     lrn: '223456789014',
-    password: 'pedro123',
+    password: type="password",
     curriculum: 'Senior High School',
     gradeLevel: 'Grade 11',
     section: 'Pythagoras',
