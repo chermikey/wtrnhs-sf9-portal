@@ -605,7 +605,6 @@ function App() {
     [flushCloudQueueNow]
   );
 
-  // Persist locally on changes
   useEffect(() => {
     try {
       localStorage.setItem(
@@ -617,7 +616,6 @@ function App() {
     }
   }, [students]);
 
-  // Listen to Firebase Auth state
   useEffect(() => {
     if (!auth) return undefined;
     const unsubAuth = onAuthStateChanged(auth, (user) => {
@@ -626,7 +624,6 @@ function App() {
     return () => unsubAuth();
   }, []);
 
-  // Listen to Firestore `students` collection
   useEffect(() => {
     if (!db) {
       setCloudStatus('Local Cache Mode');
@@ -675,7 +672,6 @@ function App() {
   const [encoderSubTab, setEncoderSubTab] = useState('grades');
   const [zoom, setZoom] = useState(100);
 
-  // LOGIN FORM STATES
   const [curriculum, setCurriculum] = useState('Special Program in the Arts');
   const [gradeLevel, setGradeLevel] = useState('Grade 8');
   const [section, setSection] = useState('Canseco');
@@ -684,14 +680,12 @@ function App() {
   const [password, setPassword] = useState('');
   const [loginError, setLoginError] = useState('');
 
-  // STAFF AUTH STATES (Firebase Email/Password only)
   const [staffAuthMode, setStaffAuthMode] = useState('adviser');
   const [staffEmailInput, setStaffEmailInput] = useState('');
   const [staffSecretInput, setStaffSecretInput] = useState('');
   const [staffAuthError, setStaffAuthError] = useState('');
   const [staffAuthLoading, setStaffAuthLoading] = useState(false);
 
-  // ADVISER / ADMIN ENCODER STATES
   const [encCurriculum, setEncCurriculum] = useState(
     'Special Program in the Arts'
   );
@@ -858,7 +852,6 @@ function App() {
 
   const isStaff = role === 'adviser' || role === 'admin';
 
-  // ENCODER HELPERS
   const encAvailableSections = useMemo(
     () =>
       INITIAL_SECTIONS[`${encCurriculum}|${encGrade}`] || ['Section A'],
@@ -876,7 +869,6 @@ function App() {
     [students, encCurriculum, encGrade, encSection]
   );
 
-  // Keep selectedStudentLrn valid when section/grade/curriculum changes
   useEffect(() => {
     if (studentsInEncSection.length === 0) return;
     const stillExists = studentsInEncSection.some(
@@ -1294,7 +1286,6 @@ function App() {
         return;
       }
 
-      // FALLBACK FOR FLAT / ROW CSV
       const headers = parseCsvLine(nonEmptyLines[0]).map((h) =>
         h.toLowerCase()
       );
@@ -1858,7 +1849,6 @@ function App() {
     }
   };
 
-  // STAFF AUTH GATE PAGE
   if (page === 'staff_auth') {
     const isAdminMode = staffAuthMode === 'admin';
 
@@ -2125,7 +2115,6 @@ function App() {
     );
   }
 
-  // LOGIN PAGE
   if (page === 'login') {
     return (
       <div
@@ -2523,7 +2512,10 @@ function App() {
                 color: '#64748b',
               }}
             >
-
+              <span>
+                Demo: 123456789012 / <strong>juan123</strong> (G7: maria123 •
+                G11: pedro123)
+              </span>
               <div style={{ display: 'flex', gap: '10px' }}>
                 <button
                   type="button"
@@ -2573,7 +2565,6 @@ function App() {
     );
   }
 
-  // PORTAL SHELL
   return (
     <div
       style={{
@@ -3613,7 +3604,6 @@ function App() {
             </div>
           )}
 
-          {/* ADVISER / ADMIN ENCODER PAGE */}
           {isStaff && page === 'encoder' && (
             <div
               style={{
