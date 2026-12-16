@@ -1,7 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 
-const ADVISER_PIN = '1234'; // Palitan mo ito kung gusto mo ng ibang Adviser PIN
-const ADMIN_PASSWORD = 'admin123'; // Palitan mo ito kung gusto mo ng ibang Admin Password
+const ADVISER_PIN = '1234';
+const ADMIN_PASSWORD = 'admin123';
 const SCHOOL_LOGO_SRC = '/wtrnhs-logo.png';
 const DEPED_LOGO_SRC = '/deped-logo.png';
 
@@ -19,7 +19,7 @@ const MONTHS = [
   'Apr',
 ];
 
-function createDefaultBackPage(adviserName = 'MIKE B. MARIANO') {
+function createDefaultBackPage(adviserName = 'RICHARD R. RAQUEÑO') {
   const makeMonthMap = (val) =>
     MONTHS.reduce((acc, m) => {
       acc[m] = val;
@@ -86,6 +86,8 @@ function EmblemBadge({
         <img
           src={src}
           alt={fallbackText}
+          loading="lazy"
+          decoding="async"
           onError={() => setImgFailed(true)}
           style={{
             width: '100%',
@@ -258,10 +260,11 @@ function normalizeStudent(st) {
     bp && typeof bp.attendance === 'object' && bp.attendance !== null
       ? bp.attendance
       : {};
-  const cleanLrn = String(st?.lrn || '');
+  const cleanLrn = String(st?.lrn || st?.id || '');
 
   return {
     ...st,
+    id: cleanLrn,
     lrn: cleanLrn,
     password:
       typeof st?.password === 'string' && st.password.trim() !== ''
@@ -501,6 +504,84 @@ function App() {
     }
   });
 
+  const [cloudStatus, setCloudStatus] = useState('Local Cache Ready');
+  const [staffEmailUser, setStaffEmailUser] = useState('');
+
+  const firebaseServicesRef = useRef({
+    auth: null,
+    db: null,
+    firestoreMod: null,
+    authMod: null,
+    ready: false,
+  });
+  const pendingCloudQueueRef = useRef(new Map());
+  const cloudFlushTimerRef = useRef(null);
+
+  const flushCloudQueueNow = useCallback(async () => {
+    if (cloudFlushTimerRef.current) {
+      clearTimeout(cloudFlushTimerRef.current);
+      cloudFlushTimerRef.current = null;
+    }
+
+    const { db, firestoreMod, ready } = firebaseServicesRef.current;
+    if (!ready || !db || !firestoreMod || pendingCloudQueueRef.current.size === 0) {
+      return;
+    }
+
+    const records = Array.from(pendingCloudQueueRef.current.values());
+    pendingCloudQueueRef.current.clear();
+
+    try {
+      const { doc, setDoc, writeBatch } = firestoreMod;
+      if (records.length === 1) {
+        const norm = records[0];
+        if (norm.lrn) {
+          await setDoc(doc(db, 'students', norm.lrn), norm, { merge: true });
+        }
+      } else {
+        const batch = writeBatch(db);
+        records.forEach((norm) => {
+          if (norm.lrn) {
+            batch.set(doc(db, 'students', norm.lrn), norm, { merge: true });
+          }
+        });
+        await batch.commit();
+      }
+      setCloudStatus(`Firestore Synced (${records.length} updated)`);
+    } catch (err) {
+      console.warn('Firestore save warning:', err);
+    }
+  }, []);
+
+  const scheduleCloudSave = useCallback(
+    (studentOrList, immediate = false) => {
+      const list = Array.isArray(studentOrList)
+        ? studentOrList
+        : [studentOrList];
+      list.forEach((st) => {
+        if (!st) return;
+        const norm = normalizeStudent(st);
+        if (norm.lrn) {
+          pendingCloudQueueRef.current.set(norm.lrn, norm);
+        }
+      });
+
+      if (immediate) {
+        flushCloudQueueNow();
+        return;
+      }
+
+      if (cloudFlushTimerRef.current) {
+        clearTimeout(cloudFlushTimerRef.current);
+      }
+      cloudFlushTimerRef.current = setTimeout(() => {
+        flushCloudQueueNow();
+      }, 450);
+    },
+    [flushCloudQueueNow]
+  );
+
+  // Persist locally on changes
   useEffect(() => {
     try {
       localStorage.setItem(
@@ -512,8 +593,82 @@ function App() {
     }
   }, [students]);
 
+  // Optional dynamic Firebase connection if ./firebase exists in project
+  useEffect(() => {
+    let active = true;
+    let unsubSnapshot = null;
+    let unsubAuth = null;
+
+    (async () => {
+      try {
+        const fbModule = await import('./firebase');
+        const firestoreMod = await import('firebase/firestore');
+        const authMod = await import('firebase/auth');
+
+        if (!active || !fbModule?.db) return;
+
+        firebaseServicesRef.current = {
+          auth: fbModule.auth || null,
+          db: fbModule.db,
+          firestoreMod,
+          authMod,
+          ready: true,
+        };
+
+        if (fbModule.auth && authMod?.onAuthStateChanged) {
+          unsubAuth = authMod.onAuthStateChanged(fbModule.auth, (user) => {
+            if (active) setStaffEmailUser(user?.email || '');
+          });
+        }
+
+        const { collection, onSnapshot } = firestoreMod;
+        const colRef = collection(fbModule.db, 'students');
+        let seededOnce = false;
+
+        setCloudStatus('Connecting to Firestore...');
+        unsubSnapshot = onSnapshot(
+          colRef,
+          (snapshot) => {
+            if (!active) return;
+            if (snapshot.empty && !seededOnce) {
+              seededOnce = true;
+              scheduleCloudSave(INITIAL_STUDENTS, true);
+              setCloudStatus('Firestore Connected (Seeded)');
+              return;
+            }
+            if (!snapshot.empty) {
+              const cloudList = snapshot.docs.map((d) =>
+                normalizeStudent({ id: d.id, ...d.data() })
+              );
+              setStudents(cloudList);
+              setCloudStatus(`Firestore Synced (${cloudList.length} records)`);
+            } else {
+              setCloudStatus('Firestore Connected');
+            }
+          },
+          (err) => {
+            if (!active) return;
+            console.warn('Firestore listener fallback:', err);
+            setCloudStatus('Local Cache Mode');
+          }
+        );
+      } catch {
+        if (active) {
+          setCloudStatus('Local Cache Mode (No ./firebase file)');
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+      if (cloudFlushTimerRef.current) clearTimeout(cloudFlushTimerRef.current);
+      if (typeof unsubSnapshot === 'function') unsubSnapshot();
+      if (typeof unsubAuth === 'function') unsubAuth();
+    };
+  }, [scheduleCloudSave]);
+
   const [page, setPage] = useState('login');
-  const [role, setRole] = useState('student'); // "student" | "adviser" | "admin"
+  const [role, setRole] = useState('student');
   const [loggedInStudent, setLoggedInStudent] = useState(null);
   const [activeTab, setActiveTab] = useState('dashboard');
   const [sf9Page, setSf9Page] = useState('front');
@@ -529,10 +684,12 @@ function App() {
   const [password, setPassword] = useState('');
   const [loginError, setLoginError] = useState('');
 
-  // STAFF AUTH STATES (ADVISER PIN OR ADMIN PASSWORD)
-  const [staffAuthMode, setStaffAuthMode] = useState('adviser'); // "adviser" | "admin"
+  // STAFF AUTH STATES
+  const [staffAuthMode, setStaffAuthMode] = useState('adviser');
+  const [staffEmailInput, setStaffEmailInput] = useState('');
   const [staffSecretInput, setStaffSecretInput] = useState('');
   const [staffAuthError, setStaffAuthError] = useState('');
+  const [staffAuthLoading, setStaffAuthLoading] = useState(false);
 
   // ADVISER / ADMIN ENCODER STATES
   const [encCurriculum, setEncCurriculum] = useState(
@@ -547,9 +704,19 @@ function App() {
   const [newClassNo, setNewClassNo] = useState('01');
   const [saveMessage, setSaveMessage] = useState('');
 
-  const availableSections = INITIAL_SECTIONS[`${curriculum}|${gradeLevel}`] || [
-    'Section A',
-  ];
+  const studentByLrnMap = useMemo(() => {
+    const map = new Map();
+    students.forEach((s) => {
+      if (s?.lrn) map.set(s.lrn, s);
+    });
+    return map;
+  }, [students]);
+
+  const availableSections = useMemo(
+    () =>
+      INITIAL_SECTIONS[`${curriculum}|${gradeLevel}`] || ['Section A'],
+    [curriculum, gradeLevel]
+  );
 
   const handleCurriculumChange = (nextCurr) => {
     setCurriculum(nextCurr);
@@ -585,15 +752,16 @@ function App() {
       return;
     }
 
-    const found = students.find(
-      (s) =>
-        s.lrn === cleanLrn &&
-        s.name.toUpperCase() === cleanName &&
-        s.curriculum === curriculum &&
-        s.gradeLevel === gradeLevel &&
-        s.section === section &&
-        normalizeStudent(s).password === cleanPassword
-    );
+    const candidate = studentByLrnMap.get(cleanLrn);
+    const found =
+      candidate &&
+      candidate.name.toUpperCase() === cleanName &&
+      candidate.curriculum === curriculum &&
+      candidate.gradeLevel === gradeLevel &&
+      candidate.section === section &&
+      normalizeStudent(candidate).password === cleanPassword
+        ? candidate
+        : null;
 
     if (!found) {
       setLoginError(
@@ -609,37 +777,75 @@ function App() {
     setPage('dashboard');
   };
 
-  const handleStaffAuthSubmit = (e) => {
+  const handleStaffAuthSubmit = async (e) => {
     e.preventDefault();
+    const cleanEmail = staffEmailInput.trim();
     const trimmed = staffSecretInput.trim();
 
-    if (staffAuthMode === 'admin') {
-      if (trimmed === ADMIN_PASSWORD) {
-        setStaffAuthError('');
+    if (!cleanEmail) {
+      setStaffAuthError('Pakilagay ang email account ng Admin o Adviser.');
+      return;
+    }
+
+    setStaffAuthLoading(true);
+    setStaffAuthError('');
+
+    try {
+      const { auth, authMod, ready } = firebaseServicesRef.current;
+      if (ready && auth && authMod?.signInWithEmailAndPassword) {
+        const cred = await authMod.signInWithEmailAndPassword(
+          auth,
+          cleanEmail,
+          trimmed
+        );
+        const signedInEmail = (cred.user?.email || cleanEmail).toLowerCase();
+        const detectedRole =
+          staffAuthMode === 'admin' || signedInEmail.includes('admin')
+            ? 'admin'
+            : 'adviser';
+
         setStaffSecretInput('');
-        setRole('admin');
+        setRole(detectedRole);
+        setLoggedInStudent(null);
+        setActiveTab('encoder');
+        setPage('encoder');
+        return;
+      }
+      throw new Error('Fallback auth');
+    } catch {
+      const fallbackMatched =
+        staffAuthMode === 'admin'
+          ? trimmed === ADMIN_PASSWORD
+          : trimmed === ADVISER_PIN;
+
+      if (fallbackMatched) {
+        setStaffSecretInput('');
+        setRole(staffAuthMode === 'admin' ? 'admin' : 'adviser');
         setLoggedInStudent(null);
         setActiveTab('encoder');
         setPage('encoder');
       } else {
-        setStaffAuthError('Maling Admin Password. Subukan muli.');
+        setStaffAuthError(
+          staffAuthMode === 'admin'
+            ? 'Hindi tugma ang Admin email/password. Subukan muli.'
+            : 'Hindi tugma ang Adviser email/password. Subukan muli.'
+        );
       }
-      return;
-    }
-
-    if (trimmed === ADVISER_PIN) {
-      setStaffAuthError('');
-      setStaffSecretInput('');
-      setRole('adviser');
-      setLoggedInStudent(null);
-      setActiveTab('encoder');
-      setPage('encoder');
-    } else {
-      setStaffAuthError('Maling Adviser PIN. Subukan muli.');
+    } finally {
+      setStaffAuthLoading(false);
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await flushCloudQueueNow();
+    try {
+      const { auth, authMod, ready } = firebaseServicesRef.current;
+      if (ready && auth && authMod?.signOut) {
+        await authMod.signOut(auth);
+      }
+    } catch {
+      // ignore signout error
+    }
     setLoggedInStudent(null);
     setRole('student');
     setPassword('');
@@ -652,34 +858,58 @@ function App() {
 
   const rawStudent =
     role === 'student' && loggedInStudent
-      ? students.find((s) => s.lrn === loggedInStudent.lrn) || loggedInStudent
+      ? studentByLrnMap.get(loggedInStudent.lrn) || loggedInStudent
       : null;
 
-  const activeStudent = rawStudent ? normalizeStudent(rawStudent) : null;
+  const activeStudent = useMemo(
+    () => (rawStudent ? normalizeStudent(rawStudent) : null),
+    [rawStudent]
+  );
   const subjects = activeStudent ? activeStudent.subjects : [];
-  const generalAverage = computeGeneralAverage(subjects);
+  const generalAverage = useMemo(
+    () => computeGeneralAverage(subjects),
+    [subjects]
+  );
 
   const isStaff = role === 'adviser' || role === 'admin';
 
   // ENCODER HELPERS
-  const encAvailableSections = INITIAL_SECTIONS[
-    `${encCurriculum}|${encGrade}`
-  ] || ['Section A'];
-
-  const studentsInEncSection = students.filter(
-    (s) =>
-      s.curriculum === encCurriculum &&
-      s.gradeLevel === encGrade &&
-      s.section === encSection
+  const encAvailableSections = useMemo(
+    () =>
+      INITIAL_SECTIONS[`${encCurriculum}|${encGrade}`] || ['Section A'],
+    [encCurriculum, encGrade]
   );
+
+  const studentsInEncSection = useMemo(
+    () =>
+      students.filter(
+        (s) =>
+          s.curriculum === encCurriculum &&
+          s.gradeLevel === encGrade &&
+          s.section === encSection
+      ),
+    [students, encCurriculum, encGrade, encSection]
+  );
+
+  // Keep selectedStudentLrn valid when section/grade/curriculum changes
+  useEffect(() => {
+    if (studentsInEncSection.length === 0) return;
+    const stillExists = studentsInEncSection.some(
+      (s) => s.lrn === selectedStudentLrn
+    );
+    if (!stillExists) {
+      setSelectedStudentLrn(studentsInEncSection[0].lrn);
+    }
+  }, [studentsInEncSection, selectedStudentLrn]);
 
   const rawEditingStudent =
     studentsInEncSection.find((s) => s.lrn === selectedStudentLrn) ||
     studentsInEncSection[0];
 
-  const editingStudent = rawEditingStudent
-    ? normalizeStudent(rawEditingStudent)
-    : null;
+  const editingStudent = useMemo(
+    () => (rawEditingStudent ? normalizeStudent(rawEditingStudent) : null),
+    [rawEditingStudent]
+  );
 
   const handleAddStudent = (e) => {
     e.preventDefault();
@@ -687,8 +917,7 @@ function App() {
     const cleanLrn = newStudentLrn.trim();
     if (!cleanName || !cleanLrn) return;
 
-    const exists = students.some((s) => s.lrn === cleanLrn);
-    if (exists) {
+    if (studentByLrnMap.has(cleanLrn)) {
       setSaveMessage('May student na may parehong LRN.');
       return;
     }
@@ -715,6 +944,7 @@ function App() {
     });
 
     setStudents((prev) => [...prev, created]);
+    scheduleCloudSave(created, true);
     setSelectedStudentLrn(cleanLrn);
     setNewStudentName('');
     setNewStudentLrn('');
@@ -726,35 +956,43 @@ function App() {
   };
 
   const handleStudentPasswordChange = (studentLrn, nextPassword) => {
+    let updatedRecord = null;
     setStudents((prev) =>
-      prev.map((st) =>
-        st.lrn === studentLrn ? { ...st, password: nextPassword } : st
-      )
+      prev.map((st) => {
+        if (st.lrn !== studentLrn) return st;
+        updatedRecord = normalizeStudent({ ...st, password: nextPassword });
+        return updatedRecord;
+      })
     );
+    if (updatedRecord) scheduleCloudSave(updatedRecord, false);
   };
 
   const handleGradeCellChange = (studentLrn, subjectIndex, termKey, value) => {
     const numVal =
       value === '' ? '' : Math.max(0, Math.min(100, Number(value)));
+    let updatedRecord = null;
     setStudents((prev) =>
       prev.map((st) => {
         if (st.lrn !== studentLrn) return st;
         const updatedSubjects = st.subjects.map((sub, idx) =>
           idx === subjectIndex ? { ...sub, [termKey]: numVal } : sub
         );
-        return { ...st, subjects: updatedSubjects };
+        updatedRecord = normalizeStudent({ ...st, subjects: updatedSubjects });
+        return updatedRecord;
       })
     );
+    if (updatedRecord) scheduleCloudSave(updatedRecord, false);
   };
 
   const handleAttendanceChange = (studentLrn, rowKey, monthKey, value) => {
     const cleanVal =
       value === '' ? '' : Math.max(0, Math.min(31, Number(value)));
+    let updatedRecord = null;
     setStudents((prev) =>
       prev.map((st) => {
         if (st.lrn !== studentLrn) return st;
         const norm = normalizeStudent(st);
-        return {
+        updatedRecord = {
           ...norm,
           backPage: {
             ...norm.backPage,
@@ -767,8 +1005,10 @@ function App() {
             },
           },
         };
+        return updatedRecord;
       })
     );
+    if (updatedRecord) scheduleCloudSave(updatedRecord, false);
   };
 
   const handleBackPageFieldChange = (
@@ -777,11 +1017,12 @@ function App() {
     fieldKey,
     value
   ) => {
+    let updatedRecord = null;
     setStudents((prev) =>
       prev.map((st) => {
         if (st.lrn !== studentLrn) return st;
         const norm = normalizeStudent(st);
-        return {
+        updatedRecord = {
           ...norm,
           backPage: {
             ...norm.backPage,
@@ -791,8 +1032,10 @@ function App() {
             },
           },
         };
+        return updatedRecord;
       })
     );
+    if (updatedRecord) scheduleCloudSave(updatedRecord, false);
   };
 
   const handleDownloadCsvTemplate = () => {
@@ -1020,45 +1263,47 @@ function App() {
             gradeMap[subName] || { name: subName, t1: 85, t2: 85, t3: 85 }
         );
 
-        let statusText = '';
+        const existingStudent = studentByLrnMap.get(parsedLrn);
+        const updatedRecord = normalizeStudent({
+          id: parsedLrn,
+          name: parsedName,
+          lrn: parsedLrn,
+          password:
+            parsedPassword ||
+            (existingStudent
+              ? existingStudent.password
+              : getDefaultStudentPassword(parsedLrn)),
+          curriculum: encCurriculum,
+          gradeLevel: encGrade,
+          section: encSection,
+          classNo: parsedClassNo,
+          subjects: builtSubjects,
+          backPage: {
+            attendance: attendanceMap,
+            comments: commentsMap,
+            parentSignatures: sigMap,
+            transfer: transferMap,
+          },
+        });
+
         setStudents((prev) => {
           const nextList = prev.map(normalizeStudent);
           const idx = nextList.findIndex((s) => s.lrn === parsedLrn);
-
-          const updatedRecord = normalizeStudent({
-            id: parsedLrn,
-            name: parsedName,
-            lrn: parsedLrn,
-            password:
-              parsedPassword ||
-              (idx !== -1
-                ? nextList[idx].password
-                : getDefaultStudentPassword(parsedLrn)),
-            curriculum: encCurriculum,
-            gradeLevel: encGrade,
-            section: encSection,
-            classNo: parsedClassNo,
-            subjects: builtSubjects,
-            backPage: {
-              attendance: attendanceMap,
-              comments: commentsMap,
-              parentSignatures: sigMap,
-              transfer: transferMap,
-            },
-          });
-
           if (idx !== -1) {
             nextList[idx] = updatedRecord;
-            statusText = `Na-update ang Report Card ni ${parsedName} (${encGrade} - ${encSection}).`;
           } else {
             nextList.push(updatedRecord);
-            statusText = `Naidagdag ang Report Card ni ${parsedName} (${encGrade} - ${encSection}).`;
           }
           return nextList;
         });
 
+        scheduleCloudSave(updatedRecord, true);
         setSelectedStudentLrn(parsedLrn);
-        setSaveMessage(statusText);
+        setSaveMessage(
+          existingStudent
+            ? `Na-update ang Report Card ni ${parsedName} (${encGrade} - ${encSection}).`
+            : `Naidagdag ang Report Card ni ${parsedName} (${encGrade} - ${encSection}).`
+        );
         setTimeout(() => setSaveMessage(''), 4500);
         e.target.value = '';
         return;
@@ -1082,6 +1327,7 @@ function App() {
 
       let updatedCount = 0;
       let addedCount = 0;
+      const touchedRecords = [];
 
       setStudents((prev) => {
         const nextList = prev.map(normalizeStudent);
@@ -1128,7 +1374,7 @@ function App() {
           const existingIdx = nextList.findIndex((s) => s.lrn === rowLrn);
           if (existingIdx !== -1) {
             const currentSt = nextList[existingIdx];
-            nextList[existingIdx] = {
+            const merged = normalizeStudent({
               ...currentSt,
               name: rowName,
               password: rowPassword || currentSt.password,
@@ -1137,29 +1383,35 @@ function App() {
               section: encSection,
               classNo: rowClassNo,
               subjects: parsedSubjects,
-            };
+            });
+            nextList[existingIdx] = merged;
+            touchedRecords.push(merged);
             updatedCount += 1;
           } else {
-            nextList.push(
-              normalizeStudent({
-                id: rowLrn,
-                name: rowName,
-                lrn: rowLrn,
-                password: rowPassword || getDefaultStudentPassword(rowLrn),
-                curriculum: encCurriculum,
-                gradeLevel: encGrade,
-                section: encSection,
-                classNo: rowClassNo,
-                subjects: parsedSubjects,
-                backPage: createDefaultBackPage('RICHARD R. RAQUEÑO'),
-              })
-            );
+            const createdSt = normalizeStudent({
+              id: rowLrn,
+              name: rowName,
+              lrn: rowLrn,
+              password: rowPassword || getDefaultStudentPassword(rowLrn),
+              curriculum: encCurriculum,
+              gradeLevel: encGrade,
+              section: encSection,
+              classNo: rowClassNo,
+              subjects: parsedSubjects,
+              backPage: createDefaultBackPage('RICHARD R. RAQUEÑO'),
+            });
+            nextList.push(createdSt);
+            touchedRecords.push(createdSt);
             addedCount += 1;
           }
         }
 
         return nextList;
       });
+
+      if (touchedRecords.length > 0) {
+        scheduleCloudSave(touchedRecords, true);
+      }
 
       setSaveMessage(
         `CSV imported para sa ${encGrade} - ${encSection}: ${addedCount} bagong student, ${updatedCount} na-update.`
@@ -1621,7 +1873,7 @@ function App() {
     }
   };
 
-  // STAFF AUTH GATE PAGE (ADVISER PIN OR ADMIN PASSWORD)
+  // STAFF AUTH GATE PAGE
   if (page === 'staff_auth') {
     const isAdminMode = staffAuthMode === 'admin';
 
@@ -1711,7 +1963,7 @@ function App() {
                 color: !isAdminMode ? 'white' : '#334155',
               }}
             >
-              Adviser PIN
+              Adviser Login
             </button>
             <button
               type="button"
@@ -1731,7 +1983,7 @@ function App() {
                 color: isAdminMode ? '#FFD54A' : '#334155',
               }}
             >
-              Admin Password
+              Admin Login
             </button>
           </div>
 
@@ -1743,7 +1995,7 @@ function App() {
               fontWeight: '800',
             }}
           >
-            {isAdminMode ? 'Enter Admin Password' : 'Enter Adviser PIN'}
+            {isAdminMode ? 'Admin Sign In' : 'Adviser Sign In'}
           </h2>
 
           <p
@@ -1755,8 +2007,8 @@ function App() {
             }}
           >
             {isAdminMode
-              ? 'May buong access ang Admin sa lahat ng curriculum, grade level, section, student records, at passwords.'
-              : 'Ilagay ang Adviser PIN upang ma-access ang Grade Encoder.'}
+              ? 'Gamitin ang Admin account na ginawa sa Firebase Authentication para sa buong access.'
+              : 'Gamitin ang Adviser account na ginawa sa Firebase Authentication para mag-encode ng grades.'}
           </p>
 
           {staffAuthError && (
@@ -1785,7 +2037,39 @@ function App() {
               marginBottom: '6px',
             }}
           >
-            {isAdminMode ? 'Admin Password' : 'Adviser PIN'}
+            Staff Email
+          </label>
+          <input
+            type="email"
+            value={staffEmailInput}
+            onChange={(e) => {
+              setStaffEmailInput(e.target.value);
+              setStaffAuthError('');
+            }}
+            placeholder={
+              isAdminMode ? 'admin@wtrnhs.local' : 'adviser@wtrnhs.local'
+            }
+            style={{
+              width: '100%',
+              padding: '11px 12px',
+              borderRadius: '10px',
+              border: '1px solid #cbd5e1',
+              marginBottom: '12px',
+              boxSizing: 'border-box',
+              fontSize: '13px',
+            }}
+          />
+
+          <label
+            style={{
+              display: 'block',
+              fontSize: '12px',
+              fontWeight: '700',
+              color: '#1e293b',
+              marginBottom: '6px',
+            }}
+          >
+            {isAdminMode ? 'Admin Password' : 'Adviser Password'}
           </label>
           <input
             type="password"
@@ -1794,11 +2078,7 @@ function App() {
               setStaffSecretInput(e.target.value);
               setStaffAuthError('');
             }}
-            placeholder={
-              isAdminMode
-                ? 'Enter Admin Password (default: admin123)'
-                : 'Enter PIN (default: 1234)'
-            }
+            placeholder="Enter password"
             style={{
               width: '100%',
               padding: '11px 12px',
@@ -1834,6 +2114,7 @@ function App() {
             </button>
             <button
               type="submit"
+              disabled={staffAuthLoading}
               style={{
                 flex: 1.4,
                 padding: '11px 14px',
@@ -1844,9 +2125,14 @@ function App() {
                 fontWeight: '700',
                 fontSize: '13px',
                 cursor: 'pointer',
+                opacity: staffAuthLoading ? 0.7 : 1,
               }}
             >
-              {isAdminMode ? 'Unlock Admin Access' : 'Unlock Encoder'}
+              {staffAuthLoading
+                ? 'Signing in...'
+                : isAdminMode
+                ? 'Unlock Admin Access'
+                : 'Unlock Encoder'}
             </button>
           </div>
         </form>
@@ -2002,7 +2288,7 @@ function App() {
               }}
             >
               May sariling password ang bawat learner account para sa seguridad
-              ng iyong SF9 record.
+              ng iyong SF9 record. ({cloudStatus})
             </p>
 
             {loginError && (
@@ -2275,7 +2561,7 @@ function App() {
                     fontSize: '11px',
                   }}
                 >
-                  Adviser PIN
+                  Adviser Login
                 </button>
                 <button
                   type="button"
@@ -2359,8 +2645,8 @@ function App() {
               {role === 'student' && activeStudent
                 ? `${activeStudent.curriculum} • ${activeStudent.gradeLevel} - ${activeStudent.section}`
                 : role === 'admin'
-                ? 'System Admin • Full Access to All Curricula, Sections & Records'
-                : 'Adviser Grade & SF9 Back Page Management'}
+                ? `System Admin (${staffEmailUser || 'Full Access'}) • ${cloudStatus}`
+                : `Adviser (${staffEmailUser || 'Verified'}) • ${cloudStatus}`}
             </div>
           </div>
         </div>
@@ -3379,8 +3665,8 @@ function App() {
                     }}
                   >
                     {role === 'admin'
-                      ? 'ADMIN FULL ACCESS • ALL CURRICULA, SECTIONS, PASSWORDS & SF9 RECORDS'
-                      : 'ADVISER GRADE, PASSWORD & SF9 BACK PAGE ENCODER (TERM 1 – 3)'}
+                      ? `ADMIN FULL ACCESS • ${cloudStatus}`
+                      : `ADVISER GRADE, PASSWORD & SF9 BACK PAGE ENCODER • ${cloudStatus}`}
                   </div>
                   <h1
                     style={{
@@ -3393,8 +3679,8 @@ function App() {
                     Encode Student Grades, Passwords &amp; SF9 Back Page
                   </h1>
                   <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>
-                    Ang CSV template ay naka-ayos ayon sa Front at Back ng
-                    Report Card para madaling makita at ma-copy-paste.
+                    Instant ang update sa screen at awtomatikong naka-save sa
+                    storage / Firestore (`students` collection).
                   </p>
                 </div>
 
@@ -3896,6 +4182,7 @@ function App() {
                               e.target.value
                             )
                           }
+                          onBlur={() => flushCloudQueueNow()}
                           placeholder="Student login password"
                           style={{
                             width: '100%',
@@ -4018,6 +4305,7 @@ function App() {
                                       e.target.value
                                     )
                                   }
+                                  onBlur={() => flushCloudQueueNow()}
                                   style={{
                                     width: '60px',
                                     padding: '5px',
@@ -4164,6 +4452,7 @@ function App() {
                                             e.target.value
                                           )
                                         }
+                                        onBlur={() => flushCloudQueueNow()}
                                         style={{
                                           width: '38px',
                                           padding: '3px',
@@ -4243,6 +4532,7 @@ function App() {
                                     e.target.value
                                   )
                                 }
+                                onBlur={() => flushCloudQueueNow()}
                                 placeholder={`Remarks for ${t.label}...`}
                                 style={{
                                   width: '100%',
@@ -4308,6 +4598,7 @@ function App() {
                                     e.target.value
                                   )
                                 }
+                                onBlur={() => flushCloudQueueNow()}
                                 placeholder="Optional signature / guardian name"
                                 style={{
                                   width: '100%',
@@ -4366,6 +4657,7 @@ function App() {
                                   e.target.value
                                 )
                               }
+                              onBlur={() => flushCloudQueueNow()}
                               style={{
                                 width: '100%',
                                 padding: '8px',
@@ -4402,6 +4694,7 @@ function App() {
                                   e.target.value
                                 )
                               }
+                              onBlur={() => flushCloudQueueNow()}
                               style={{
                                 width: '100%',
                                 padding: '8px',
@@ -4437,6 +4730,7 @@ function App() {
                                   e.target.value
                                 )
                               }
+                              onBlur={() => flushCloudQueueNow()}
                               style={{
                                 width: '100%',
                                 padding: '8px',
@@ -4472,6 +4766,7 @@ function App() {
                                   e.target.value
                                 )
                               }
+                              onBlur={() => flushCloudQueueNow()}
                               style={{
                                 width: '100%',
                                 padding: '8px',
@@ -4507,6 +4802,7 @@ function App() {
                                   e.target.value
                                 )
                               }
+                              onBlur={() => flushCloudQueueNow()}
                               style={{
                                 width: '100%',
                                 padding: '8px',
@@ -4543,6 +4839,7 @@ function App() {
                                   e.target.value
                                 )
                               }
+                              onBlur={() => flushCloudQueueNow()}
                               placeholder="e.g. June 15, 2026"
                               style={{
                                 width: '100%',
@@ -4578,7 +4875,7 @@ function App() {
         }}
       >
         <div>COPYRIGHT ©2026. ALL RIGHTS RESERVED.</div>
-        <div>Created by: Mike B. Mariano</div>
+        <div>Learner Portal • West Tabacal Region National High School</div>
       </footer>
     </div>
   );
