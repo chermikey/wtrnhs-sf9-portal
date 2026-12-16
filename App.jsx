@@ -1,7 +1,18 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import {
+  collection,
+  doc,
+  onSnapshot,
+  setDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut,
+} from 'firebase/auth';
+import { auth, db } from './firebase';
 
-const ADVISER_PIN = '1234';
-const ADMIN_PASSWORD = 'admin123';
 const SCHOOL_LOGO_SRC = '/wtrnhs-logo.png';
 const DEPED_LOGO_SRC = '/deped-logo.png';
 
@@ -491,6 +502,29 @@ function buildReportCardCsvForStudent(rawStudent, curriculumName) {
   return rows.join('\n');
 }
 
+function getFirebaseAuthErrorMessage(err, mode) {
+  const code = err?.code || '';
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found'
+  ) {
+    return mode === 'admin'
+      ? 'Hindi tugma ang Admin email o password.'
+      : 'Hindi tugma ang Adviser email o password.';
+  }
+  if (code === 'auth/invalid-email') {
+    return 'Hindi wasto ang format ng email address.';
+  }
+  if (code === 'auth/too-many-requests') {
+    return 'Masyadong maraming login attempts. Maghintay sandali at subukan muli.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'May isyu sa internet o network connection.';
+  }
+  return 'Hindi ma-authenticate ang account. Pakisuri ang Email/Password sign-in sa Firebase.';
+}
+
 function App() {
   const [students, setStudents] = useState(() => {
     try {
@@ -504,16 +538,9 @@ function App() {
     }
   });
 
-  const [cloudStatus, setCloudStatus] = useState('Local Cache Ready');
+  const [cloudStatus, setCloudStatus] = useState('Connecting to Firestore...');
   const [staffEmailUser, setStaffEmailUser] = useState('');
 
-  const firebaseServicesRef = useRef({
-    auth: null,
-    db: null,
-    firestoreMod: null,
-    authMod: null,
-    ready: false,
-  });
   const pendingCloudQueueRef = useRef(new Map());
   const cloudFlushTimerRef = useRef(null);
 
@@ -523,16 +550,12 @@ function App() {
       cloudFlushTimerRef.current = null;
     }
 
-    const { db, firestoreMod, ready } = firebaseServicesRef.current;
-    if (!ready || !db || !firestoreMod || pendingCloudQueueRef.current.size === 0) {
-      return;
-    }
+    if (!db || pendingCloudQueueRef.current.size === 0) return;
 
     const records = Array.from(pendingCloudQueueRef.current.values());
     pendingCloudQueueRef.current.clear();
 
     try {
-      const { doc, setDoc, writeBatch } = firestoreMod;
       if (records.length === 1) {
         const norm = records[0];
         if (norm.lrn) {
@@ -550,6 +573,7 @@ function App() {
       setCloudStatus(`Firestore Synced (${records.length} updated)`);
     } catch (err) {
       console.warn('Firestore save warning:', err);
+      setCloudStatus('Local Cache (Firestore Write Pending)');
     }
   }, []);
 
@@ -593,77 +617,53 @@ function App() {
     }
   }, [students]);
 
-  // Optional dynamic Firebase connection if ./firebase exists in project
+  // Listen to Firebase Auth state
   useEffect(() => {
-    let active = true;
-    let unsubSnapshot = null;
-    let unsubAuth = null;
+    if (!auth) return undefined;
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
+      setStaffEmailUser(user?.email || '');
+    });
+    return () => unsubAuth();
+  }, []);
 
-    (async () => {
-      try {
-        const fbModule = await import('./firebase');
-        const firestoreMod = await import('firebase/firestore');
-        const authMod = await import('firebase/auth');
+  // Listen to Firestore `students` collection
+  useEffect(() => {
+    if (!db) {
+      setCloudStatus('Local Cache Mode');
+      return undefined;
+    }
 
-        if (!active || !fbModule?.db) return;
+    const colRef = collection(db, 'students');
+    let seededOnce = false;
 
-        firebaseServicesRef.current = {
-          auth: fbModule.auth || null,
-          db: fbModule.db,
-          firestoreMod,
-          authMod,
-          ready: true,
-        };
-
-        if (fbModule.auth && authMod?.onAuthStateChanged) {
-          unsubAuth = authMod.onAuthStateChanged(fbModule.auth, (user) => {
-            if (active) setStaffEmailUser(user?.email || '');
-          });
+    const unsubSnapshot = onSnapshot(
+      colRef,
+      (snapshot) => {
+        if (snapshot.empty && !seededOnce && auth?.currentUser) {
+          seededOnce = true;
+          scheduleCloudSave(INITIAL_STUDENTS, true);
+          setCloudStatus('Firestore Connected (Seeded)');
+          return;
         }
-
-        const { collection, onSnapshot } = firestoreMod;
-        const colRef = collection(fbModule.db, 'students');
-        let seededOnce = false;
-
-        setCloudStatus('Connecting to Firestore...');
-        unsubSnapshot = onSnapshot(
-          colRef,
-          (snapshot) => {
-            if (!active) return;
-            if (snapshot.empty && !seededOnce) {
-              seededOnce = true;
-              scheduleCloudSave(INITIAL_STUDENTS, true);
-              setCloudStatus('Firestore Connected (Seeded)');
-              return;
-            }
-            if (!snapshot.empty) {
-              const cloudList = snapshot.docs.map((d) =>
-                normalizeStudent({ id: d.id, ...d.data() })
-              );
-              setStudents(cloudList);
-              setCloudStatus(`Firestore Synced (${cloudList.length} records)`);
-            } else {
-              setCloudStatus('Firestore Connected');
-            }
-          },
-          (err) => {
-            if (!active) return;
-            console.warn('Firestore listener fallback:', err);
-            setCloudStatus('Local Cache Mode');
-          }
-        );
-      } catch {
-        if (active) {
-          setCloudStatus('Local Cache Mode (No ./firebase file)');
+        if (!snapshot.empty) {
+          const cloudList = snapshot.docs.map((d) =>
+            normalizeStudent({ id: d.id, ...d.data() })
+          );
+          setStudents(cloudList);
+          setCloudStatus(`Firestore Synced (${cloudList.length} records)`);
+        } else {
+          setCloudStatus('Firestore Connected');
         }
+      },
+      (err) => {
+        console.warn('Firestore listener warning:', err);
+        setCloudStatus('Local Cache Mode');
       }
-    })();
+    );
 
     return () => {
-      active = false;
       if (cloudFlushTimerRef.current) clearTimeout(cloudFlushTimerRef.current);
-      if (typeof unsubSnapshot === 'function') unsubSnapshot();
-      if (typeof unsubAuth === 'function') unsubAuth();
+      unsubSnapshot();
     };
   }, [scheduleCloudSave]);
 
@@ -684,7 +684,7 @@ function App() {
   const [password, setPassword] = useState('');
   const [loginError, setLoginError] = useState('');
 
-  // STAFF AUTH STATES
+  // STAFF AUTH STATES (Firebase Email/Password only)
   const [staffAuthMode, setStaffAuthMode] = useState('adviser');
   const [staffEmailInput, setStaffEmailInput] = useState('');
   const [staffSecretInput, setStaffSecretInput] = useState('');
@@ -787,50 +787,35 @@ function App() {
       return;
     }
 
+    if (!trimmed) {
+      setStaffAuthError('Pakilagay ang password ng account.');
+      return;
+    }
+
+    if (!auth) {
+      setStaffAuthError('Hindi naka-initialize ang Firebase Auth.');
+      return;
+    }
+
     setStaffAuthLoading(true);
     setStaffAuthError('');
 
     try {
-      const { auth, authMod, ready } = firebaseServicesRef.current;
-      if (ready && auth && authMod?.signInWithEmailAndPassword) {
-        const cred = await authMod.signInWithEmailAndPassword(
-          auth,
-          cleanEmail,
-          trimmed
-        );
-        const signedInEmail = (cred.user?.email || cleanEmail).toLowerCase();
-        const detectedRole =
-          staffAuthMode === 'admin' || signedInEmail.includes('admin')
-            ? 'admin'
-            : 'adviser';
+      const cred = await signInWithEmailAndPassword(auth, cleanEmail, trimmed);
+      const signedInEmail = (cred.user?.email || cleanEmail).toLowerCase();
+      const detectedRole =
+        staffAuthMode === 'admin' || signedInEmail.includes('admin')
+          ? 'admin'
+          : 'adviser';
 
-        setStaffSecretInput('');
-        setRole(detectedRole);
-        setLoggedInStudent(null);
-        setActiveTab('encoder');
-        setPage('encoder');
-        return;
-      }
-      throw new Error('Fallback auth');
-    } catch {
-      const fallbackMatched =
-        staffAuthMode === 'admin'
-          ? trimmed === ADMIN_PASSWORD
-          : trimmed === ADVISER_PIN;
-
-      if (fallbackMatched) {
-        setStaffSecretInput('');
-        setRole(staffAuthMode === 'admin' ? 'admin' : 'adviser');
-        setLoggedInStudent(null);
-        setActiveTab('encoder');
-        setPage('encoder');
-      } else {
-        setStaffAuthError(
-          staffAuthMode === 'admin'
-            ? 'Hindi tugma ang Admin email/password. Subukan muli.'
-            : 'Hindi tugma ang Adviser email/password. Subukan muli.'
-        );
-      }
+      setStaffEmailUser(cred.user?.email || cleanEmail);
+      setStaffSecretInput('');
+      setRole(detectedRole);
+      setLoggedInStudent(null);
+      setActiveTab('encoder');
+      setPage('encoder');
+    } catch (err) {
+      setStaffAuthError(getFirebaseAuthErrorMessage(err, staffAuthMode));
     } finally {
       setStaffAuthLoading(false);
     }
@@ -839,13 +824,13 @@ function App() {
   const handleLogout = async () => {
     await flushCloudQueueNow();
     try {
-      const { auth, authMod, ready } = firebaseServicesRef.current;
-      if (ready && auth && authMod?.signOut) {
-        await authMod.signOut(auth);
+      if (auth) {
+        await signOut(auth);
       }
     } catch {
       // ignore signout error
     }
+    setStaffEmailUser('');
     setLoggedInStudent(null);
     setRole('student');
     setPassword('');
@@ -2538,10 +2523,7 @@ function App() {
                 color: '#64748b',
               }}
             >
-              <span>
-                Demo: 123456789012 / <strong>juan123</strong> (G7: maria123 •
-                G11: pedro123)
-              </span>
+
               <div style={{ display: 'flex', gap: '10px' }}>
                 <button
                   type="button"
